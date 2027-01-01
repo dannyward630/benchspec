@@ -992,7 +992,7 @@ def _seed_provenance(
     sample_dir: Path,
     arm: str,
     *,
-    actual_version: str = "1.2.3",
+    actual_version: str | None = "1.2.3",
     snapshot: str = "snap-abc",
     digest: str = "sha256:dead",
 ) -> None:
@@ -1007,8 +1007,8 @@ def _seed_provenance(
         provider="default",
         routing={},
         actual_version=actual_version,
-        actual_version_status="available",
-        actual_version_error=None,
+        actual_version_status="available" if actual_version is not None else "unavailable",
+        actual_version_error=None if actual_version is not None else "timed out",
         sandbox=SandboxProvenance.from_image_identity(
             backend="microsandbox",
             snapshot=snapshot,
@@ -1051,6 +1051,30 @@ def test_observed_arms_excludes_unrun_arm(
     assert observed_trial["actual_version_status"] == "available"
     assert observed_trial["sandbox"]["snapshot"] == "snap-abc"
     assert observed_trial["sandbox"]["image_digest"] == "sha256:dead"
+
+
+def test_probe_timeout_keeps_the_matrix_and_known_version(
+    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finish a graded run with one missing version and retain its report and matrix."""
+    monkeypatch.setattr(report, "make_agent", lambda harness=None: _StubAgent())
+    (tmp_path / "pyproject.toml").write_text(ARMS_TOML)
+    config = _configured_plugin(pytester, tmp_path)
+    workspace.set_current_iteration("iteration_01")
+    root = tmp_path / "tmp" / "evals" / "iteration_01"
+    results = root / "skills" / "archive"
+    for index, version in enumerate((None, "1.2.3")):
+        sample = seed_arm(results, "alpha", "trial", passes=1, total=1, sample=index)
+        _seed_provenance(sample, "trial", actual_version=version)
+        seed_arm(results, "alpha", "baseline", passes=0, total=1, sample=index)
+
+    session, printed = _finish_and_summarize(config)
+
+    assert session.exitstatus == 0
+    meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    assert meta["observed_arms"]["trial"]["actual_version"] == "1.2.3"
+    assert (root / "benchmark.md").is_file()
+    assert any("archive/alpha" in line and "100%" in line for line in printed)
 
 
 def test_conflicting_provenance_raises(

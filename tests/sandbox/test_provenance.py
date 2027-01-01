@@ -396,3 +396,61 @@ class TestAggregateObserved:
 
         with pytest.raises(ValueError, match=r"arm `opus`.*`actual_version`"):
             aggregate_observed([first, second])
+
+    @pytest.mark.parametrize("missing", ["version", "digest"])
+    @pytest.mark.parametrize("missing_first", [True, False])
+    def test_available_probe_wins_in_either_order(self, missing: str, missing_first: bool) -> None:
+        """Prefer a complete sample even when the timed-out probe was seen first."""
+        complete = _runtime()
+        partial = (
+            _runtime(
+                actual_version=None,
+                actual_version_status="unavailable",
+                actual_version_error="timeout",
+            )
+            if missing == "version"
+            else _runtime(
+                sandbox=_sandbox(
+                    image_digest=None,
+                    image_digest_status="unavailable",
+                    image_digest_error="timeout",
+                )
+            )
+        )
+        records = [partial, complete] if missing_first else [complete, partial]
+        assert aggregate_observed(records) == {"opus": complete.to_observed_dict()}
+
+    def test_tied_samples_keep_first_but_still_check_every_known_digest(self) -> None:
+        """A digest from a tied sample still constrains later samples."""
+        first = _runtime(
+            sandbox=_sandbox(
+                image_digest=None, image_digest_status="unavailable", image_digest_error="timeout"
+            )
+        )
+        second = _runtime(
+            actual_version=None, actual_version_status="unavailable", actual_version_error="timeout"
+        )
+        assert aggregate_observed([first, second]) == {"opus": first.to_observed_dict()}
+        with pytest.raises(ValueError, match="image_digest"):
+            aggregate_observed(
+                [first, second, _runtime(sandbox=_sandbox(image_digest="sha256:bbbb"))]
+            )
+
+    def test_missing_probes_do_not_hide_a_snapshot_conflict(self) -> None:
+        """A snapshot change is a conflict even when both probes timed out."""
+
+        def unavailable(snapshot: str) -> RuntimeProvenance:
+            return _runtime(
+                actual_version=None,
+                actual_version_status="unavailable",
+                actual_version_error="timeout",
+                sandbox=_sandbox(
+                    snapshot=snapshot,
+                    image_digest=None,
+                    image_digest_status="unavailable",
+                    image_digest_error="timeout",
+                ),
+            )
+
+        with pytest.raises(ValueError, match="snapshot"):
+            aggregate_observed([unavailable("a"), unavailable("b")])

@@ -259,24 +259,18 @@ class RuntimeProvenance:
         )
 
 
-# The fields that define what an arm measured and where. Diagnostic `*_error` strings are
-# deliberately excluded: two unavailable records for one arm describe the same environment
-# even when their transient error text differs (a probe times out on one sample, resets on
-# the next), so they dedupe rather than abort every report as a false conflict.
-_ARM_CONFLICT_FIELDS = ("effort", "provider", "routing", "actual_version", "actual_version_status")
+# The constructor requires unavailable probes to have null values and available
+# probes to have non-null values. Status and diagnostic text add no identity.
+_PROBE_FIELDS = ("actual_version", "image_digest")
+_ARM_CONFLICT_FIELDS = ("effort", "provider", "routing", "actual_version")
 _CONFLICT_FIELDS = (
-    "effort",
-    "provider",
-    "routing",
-    "actual_version",
-    "actual_version_status",
+    *_ARM_CONFLICT_FIELDS,
     "snapshot",
     "fingerprint",
     "base_image_ref",
     "install_fingerprint",
     "env_script_sha256",
     "image_digest",
-    "image_digest_status",
 )
 
 
@@ -290,12 +284,9 @@ def _conflict_field_value(record: RuntimeProvenance, field_name: str) -> object:
 def aggregate_observed(records: Iterable[RuntimeProvenance]) -> dict[str, dict]:
     """Group persisted runtime records by arm into the `observed_arms` mapping.
 
-    Records for one arm with matching environment identity (for example, one per
-    sample) dedupe to a single entry — the first seen — even when their transient
-    `*_error` diagnostic text differs. Records for one arm that disagree on an
-    identity field (`effort`, `provider`, `routing`, `snapshot`, `image_digest`,
-    `actual_version`, either status, or a fingerprint input) measured unlike things and
-    raise rather than silently combining into one report.
+    Keep the sample with the most successful probes, preferring the first
+    on ties. Check every known reading, including those from samples that
+    did not win. A missing probe says nothing about environment identity.
 
     Args:
         records: Runtime-provenance records loaded from `provenance.json` files.
@@ -307,20 +298,27 @@ def aggregate_observed(records: Iterable[RuntimeProvenance]) -> dict[str, dict]:
         ValueError: If two records for the same arm disagree on any identity field.
     """
     by_arm: dict[str, RuntimeProvenance] = {}
+    identities: dict[str, dict[str, object]] = {}
     for record in records:
-        existing = by_arm.get(record.arm)
-        if existing is None:
-            by_arm[record.arm] = record
-            continue
-
+        identity = identities.setdefault(record.arm, {})
         for field_name in _CONFLICT_FIELDS:
-            existing_value = _conflict_field_value(existing, field_name)
             new_value = _conflict_field_value(record, field_name)
+            if field_name in _PROBE_FIELDS and new_value is None:
+                continue
+            existing_value = identity.setdefault(field_name, new_value)
             if existing_value != new_value:
                 raise ValueError(
                     f"conflicting runtime provenance for arm `{record.arm}`: "
                     f"`{field_name}` differs ({existing_value!r} vs {new_value!r})"
                 )
-        # All identity fields agree; only diagnostic text may differ. Keep the first.
+
+        existing = by_arm.get(record.arm)
+        if existing is None or _probe_count(record) > _probe_count(existing):
+            by_arm[record.arm] = record
 
     return {arm: record.to_observed_dict() for arm, record in by_arm.items()}
+
+
+def _probe_count(record: RuntimeProvenance) -> int:
+    """Count the known probe readings in one sample."""
+    return sum(_conflict_field_value(record, field) is not None for field in _PROBE_FIELDS)
